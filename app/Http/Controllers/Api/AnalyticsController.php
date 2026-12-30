@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Video;
 use App\Models\VideoPlay;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -24,60 +25,71 @@ class AnalyticsController extends Controller
         $dailySince = $today->copy()->subDays(29);
         $weeklySince = $today->copy()->subWeeks(11)->startOfWeek();
 
-        // Optimized single-pass pluck for daily and weekly series
-        $recentPlays = VideoPlay::query()
-            ->where('played_at', '>=', $weeklySince)
-            ->pluck('played_at');
+        // Views live on the videos table, so they stay available even when the
+        // play history cannot be read (for example, before its migration runs).
+        try {
+            // Count per day in the database instead of loading every play.
+            $dailyCounts = VideoPlay::query()
+                ->where('played_at', '>=', $weeklySince)
+                ->selectRaw('DATE(played_at) as day, COUNT(*) as plays')
+                ->groupByRaw('DATE(played_at)')
+                ->toBase()
+                ->pluck('plays', 'day')
+                ->map(fn ($plays) => (int) $plays);
+            $totalPlays = (int) VideoPlay::query()->count();
+            $topVideos = Video::query()
+                ->withCount('plays')
+                ->orderByDesc('plays_count')
+                ->orderByDesc('views')
+                ->limit(10)
+                ->get();
+            $playsAvailable = true;
+        } catch (QueryException $e) {
+            report($e);
+            $dailyCounts = collect();
+            $totalPlays = 0;
+            $topVideos = Video::query()->orderByDesc('views')->limit(10)->get();
+            $playsAvailable = false;
+        }
 
-        $dailyCounts = $recentPlays
-            ->filter(fn ($p) => $p >= $dailySince->toDateTimeString())
-            ->countBy(fn ($p) => substr((string) $p, 0, 10));
+        $weekOf = fn (Carbon $day) => $day->isoWeekYear().$this->padIsoWeek((int) $day->isoWeek());
 
-        $weeklyCounts = $recentPlays
-            ->countBy(function ($p) {
-                $dt = Carbon::parse($p);
-                return (string) $dt->isoWeekYear() . $this->padIsoWeek((int) $dt->isoWeek());
-            });
+        $weeklyCounts = $dailyCounts
+            ->groupBy(fn (int $plays, string $day) => $weekOf(Carbon::parse($day)))
+            ->map(fn (Collection $days) => $days->sum());
 
         $daily = $this->seriesCounts(
             $dailyCounts,
             fn (Carbon $day) => $day->toDateString(),
-            $today->copy()->subDays(29),
+            $dailySince,
             30,
             fn (Carbon $day) => $day->addDay(),
         );
 
         $weekly = $this->seriesCounts(
             $weeklyCounts,
-            fn (Carbon $day) => (string) $day->isoWeekYear() . $this->padIsoWeek((int) $day->isoWeek()),
+            $weekOf,
             $weeklySince,
             12,
             fn (Carbon $day) => $day->addWeek(),
         );
 
-        $topVideos = Video::query()
-            ->withCount('plays')
-            ->orderByDesc('plays_count')
-            ->orderByDesc('views')
-            ->limit(10)
-            ->get()
-            ->map(fn (Video $video) => [
-                'id' => $video->id,
-                'title' => $video->title,
-                'views' => (int) $video->views,
-                'plays' => (int) $video->plays_count,
-            ]);
-
         return response()->json([
             'data' => [
                 'totals' => [
                     'views' => (int) Video::query()->sum('views'),
-                    'plays' => (int) VideoPlay::query()->count(),
+                    'plays' => $totalPlays,
                     'videos' => (int) Video::query()->count(),
                 ],
                 'daily' => $daily,
                 'weekly' => $weekly,
-                'top_videos' => $topVideos,
+                'top_videos' => $topVideos->map(fn (Video $video) => [
+                    'id' => $video->id,
+                    'title' => $video->title,
+                    'views' => (int) $video->views,
+                    'plays' => (int) $video->plays_count,
+                ]),
+                'plays_available' => $playsAvailable,
             ],
         ]);
     }

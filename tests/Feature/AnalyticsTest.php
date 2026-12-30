@@ -4,6 +4,7 @@ use App\Models\Purchase;
 use App\Models\User;
 use App\Models\Video;
 use App\Models\VideoPlay;
+use Illuminate\Support\Facades\Schema;
 
 it('records a play when a single video is streamed', function () {
     $user = User::factory()->create();
@@ -54,4 +55,34 @@ it('returns daily, weekly and total play analytics to admins only', function () 
     expect(count($response->json('data.weekly')))->toBe(12);
     expect($response->json('data.top_videos.0.title'))->toBe($video->title);
     expect($response->json('data.top_videos.0.plays'))->toBe(3);
+});
+
+it('groups plays by day and ISO week', function () {
+    $this->travelTo('2026-01-02 12:00:00');
+    $video = Video::factory()->create();
+    foreach (['2026-01-02 01:00:00', '2026-01-02 11:00:00', '2025-12-29 09:00:00', '2025-12-28 23:59:59'] as $playedAt) {
+        VideoPlay::create(['video_id' => $video->id, 'played_at' => $playedAt]);
+    }
+
+    $data = $this->getJson('/api/admin/analytics', tokenHeader(User::factory()->admin()->create()))->assertOk()->json('data');
+    $daily = collect($data['daily'])->pluck('plays', 'label');
+    $weekly = collect($data['weekly'])->pluck('plays', 'label');
+
+    expect($data['plays_available'])->toBeTrue();
+    expect($daily['2026-01-02'])->toBe(2);
+    expect($daily['2025-12-28'])->toBe(1);
+    expect($weekly['202601'])->toBe(3);
+    expect($weekly['202552'])->toBe(1);
+});
+
+it('still returns views when the play history table is missing', function () {
+    Video::factory()->create(['views' => 5]);
+    $admin = User::factory()->admin()->create();
+    Schema::drop('video_plays');
+
+    $this->getJson('/api/admin/analytics', tokenHeader($admin))
+        ->assertOk()
+        ->assertJsonPath('data.plays_available', false)
+        ->assertJsonPath('data.totals.views', 5)
+        ->assertJsonPath('data.top_videos.0.plays', 0);
 });
